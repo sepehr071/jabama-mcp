@@ -1,36 +1,54 @@
 import pytest
-from conftest import body, fixture
+from conftest import fixture
 
 from jabama_mcp.info import html_text
 
 pytestmark = pytest.mark.anyio
 
-FAQ = "/help/wp-json/faq/v1/search"
+FAQ_PAGES = [f"/help/faq/category/{category}/" for category in ("guest", "host", "jabama")]
 SUPPORT = "/support/api/v1/chat/faqs/public"
 BLOG = "/mag/api/site-search"
 
 
+def help_card(title, summary, path):
+    return (
+        '<li class="ws-faq-item">'
+        f'<div class="ws-faq-item-title"><h3>{title}</h3></div>'
+        '<div class="ws-faq-item-body"><div class="ws-faq-item-body-content">'
+        f'<p>{summary}</p><a href="{path}">مشاهده توضیحات تکمیلی</a></div></div></li>'
+    )
+
+
 async def test_jb_help(client, api):
-    api[FAQ] = fixture("faq_search.json")
+    articles = fixture("faq_search.json")[:2]
+    paths = ["/help/faq/tax/", "/help/faq/cancellation/"]
+    cards = [help_card(a["post_title"], "کنسلی", p) for a, p in zip(articles, paths, strict=True)]
+    api[FAQ_PAGES[0]] = "".join(cards)
+    api[FAQ_PAGES[1]] = help_card("میزبانی", "ثبت نام", "/help/faq/host-register/")
+    api[FAQ_PAGES[2]] = cards[0]
+    for path, article in zip(paths, articles, strict=True):
+        api[path] = f"<article>{article['post_content']}</article>"
     api[SUPPORT] = fixture("support_faq.json")
     data = (await client.call_tool("jb_help", {"query": "كنسلي", "limit": 2})).structured_content
     assert [h["question"] for h in data["help_center"]] == [
-        "آیا برای پرداخت و کنسلی  رزرو باید مالیات پرداخت کنم ؟",
+        "آیا برای پرداخت و کنسلی رزرو باید مالیات پرداخت کنم ؟",
         "در صورت لغو رزرو از جانب میزبان کنسلی رزرو به چه صورت خواهد شد؟",
     ]
     assert data["help_center"][0]["answer"].startswith("زمان ثبت رزرو مساوی با 1.5 درصد")
     quick = data["quick_answers"]  # 3 of the 5 support answers mention it; limit keeps 2, in score order
     assert len(quick) == 2 and quick[0]["question"].startswith("مالیات مربوط به رزرو و کنسلی")
     assert [q["category"] for q in quick] == ["پرداخت", "رزرو"]
-    faq_call = next(r for r in api.calls if r.url.path == FAQ)
-    assert body(faq_call) == {"keyword": "کنسلی"}  # Arabic ي/ك normalised to Persian
+    assert sorted(r.url.path for r in api.calls) == sorted([*FAQ_PAGES, *paths, SUPPORT])
+    assert {r.method for r in api.calls} == {"GET"}
 
 
 async def test_jb_help_no_help_center_match(client, api):
-    api[FAQ] = (404, fixture("faq_none.json"))
+    for path in FAQ_PAGES:
+        api[path] = help_card("لغو رزرو", "کنسلی", "/help/faq/cancellation/")
     api[SUPPORT] = fixture("support_faq.json")
     data = (await client.call_tool("jb_help", {"query": "zzqxw"})).structured_content
     assert data == {"help_center": [], "quick_answers": []}
+    assert sorted(r.url.path for r in api.calls) == sorted([*FAQ_PAGES, SUPPORT])
 
 
 async def test_jb_travel_guide(client, api):
