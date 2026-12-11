@@ -13,6 +13,13 @@ from .http import WWW, ApiError, fetch
 from .registry import tool
 from .stay import FullText, clip
 
+_FAQ_CARD = re.compile(
+    r'<li class="ws-faq-item">.*?<h3>(.*?)</h3>.*?<div class="ws-faq-item-body-content">(.*?)</div>\s*</div>\s*</li>',
+    re.S,
+)
+_FAQ_LINK = re.compile(r'<a href="(/help/faq/[^"?#]+/)">[^<]*</a>\s*$')
+_FAQ_ARTICLE = re.compile(r"<article\b[^>]*>(.*?)</article>", re.S)
+
 
 @tool("Help and rules")
 async def jb_help(
@@ -32,8 +39,10 @@ async def jb_help(
     For one listing's own cancellation windows use jb_stay or jb_price_quote.
     """
     q = query.strip().replace("ي", "ی").replace("ك", "ک")
-    search, support = await asyncio.gather(_faq_search(q), fetch(f"{WWW}/support/api/v1/chat/faqs/public"))
     words = [w for w in q.split() if len(w) > 1]
+    search, support = await asyncio.gather(
+        _faq_search(words, limit, full_text), fetch(f"{WWW}/support/api/v1/chat/faqs/public")
+    )
     scored = []
     for f in (support or {}).get("faqs") or []:
         hay = " ".join([f.get("question") or "", f.get("answer") or "", *(f.get("tags") or [])])
@@ -42,13 +51,7 @@ async def jb_help(
             scored.append((score, f))
     scored.sort(key=lambda x: -x[0])
     return {
-        "help_center": [
-            {
-                "question": (f.get("post_title") or "").strip(),
-                "answer": clip(html_text(f.get("post_content")), 1200, full_text),
-            }
-            for f in search[:limit]
-        ],
+        "help_center": search,
         "quick_answers": [
             {
                 "question": f.get("question"),
@@ -98,14 +101,34 @@ async def jb_travel_guide(
     return {"total": res.get("totalCount", 0), "articles": out}
 
 
-async def _faq_search(q: str) -> list[dict[str, Any]]:
-    try:
-        data = await fetch(f"{WWW}/help/wp-json/faq/v1/search", method="POST", json={"keyword": q})
-    except ApiError as e:
-        if e.status == 404:  # "no_faqs": nothing matched
-            return []
-        raise
-    return data if isinstance(data, list) else []
+async def _faq_search(words: list[str], limit: int, full_text: bool) -> list[dict[str, Any]]:
+    pages = await asyncio.gather(
+        *(fetch(f"{WWW}/help/faq/category/{category}/", text=True) for category in ("guest", "host", "jabama"))
+    )
+    cards = [card for page in pages for card in _FAQ_CARD.findall(page)]
+    if not cards:
+        raise ApiError("Jabama's help pages returned no FAQ cards.")
+    matches: dict[str, tuple[int, str, str, str | None]] = {}
+    for title, body in cards:
+        question = html_text(title)
+        link = _FAQ_LINK.search(body)
+        path = html.unescape(link[1]) if link else None
+        summary = html_text(body[: link.start()] if link else body)
+        score = sum(2 * (w in question) + (w in summary) for w in words)
+        if score:
+            matches.setdefault(path or question, (score, question, summary, path))
+    ranked = sorted(matches.values(), key=lambda m: -m[0])[:limit]
+    return await asyncio.gather(
+        *(_faq_answer(question, summary, path, full_text) for _, question, summary, path in ranked)
+    )
+
+
+async def _faq_answer(question: str, summary: str, path: str | None, full_text: bool) -> dict[str, Any]:
+    if path:
+        page = await fetch(f"{WWW}{path}", text=True)
+        if article := _FAQ_ARTICLE.search(page):
+            summary = html_text(article[1]) or summary
+    return {"question": question, "answer": clip(summary, 1200, full_text)}
 
 
 def html_text(s: Any) -> str:
